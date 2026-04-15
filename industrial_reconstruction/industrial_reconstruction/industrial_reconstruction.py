@@ -16,6 +16,8 @@ import sys
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, HistoryPolicy, ReliabilityPolicy, DurabilityPolicy
+from rclpy.duration import Duration
+from rclpy.time import Time
 from tf2_ros.buffer import Buffer
 from tf2_ros import TransformListener
 import open3d as o3d
@@ -41,6 +43,10 @@ def filterNormals(mesh, direction, angle):
    dot_prods = tri_normals @ direction
    mesh.remove_triangles_by_mask(dot_prods < np.cos(angle))
    return mesh
+
+
+def _stamp_delta_seconds(lhs, rhs):
+    return (lhs.sec + lhs.nanosec * 1e-9) - (rhs.sec + rhs.nanosec * 1e-9)
 
 class IndustrialReconstruction(Node):
 
@@ -96,6 +102,8 @@ class IndustrialReconstruction(Node):
         self.declare_parameter("camera_info_topic")
         self.declare_parameter("cache_count", 10)
         self.declare_parameter("slop", 0.01)
+        self.declare_parameter("tf_lookup_timeout_sec", 0.05)
+        self.declare_parameter("tf_future_tolerance_sec", 0.05)
 
         try:
             self.depth_image_topic = str(self.get_parameter('depth_image_topic').value)
@@ -117,6 +125,16 @@ class IndustrialReconstruction(Node):
             self.slop = float(self.get_parameter('slop').value)
         except:
             self.get_logger().info("Failed to load slop parameter")
+        try:
+            self.tf_lookup_timeout_sec = float(self.get_parameter('tf_lookup_timeout_sec').value)
+        except:
+            self.tf_lookup_timeout_sec = 0.05
+            self.get_logger().info("Failed to load tf_lookup_timeout_sec parameter")
+        try:
+            self.tf_future_tolerance_sec = float(self.get_parameter('tf_future_tolerance_sec').value)
+        except:
+            self.tf_future_tolerance_sec = 0.05
+            self.get_logger().info("Failed to load tf_future_tolerance_sec parameter")
         allow_headerless = False
 
         self.get_logger().info("depth_image_topic - " + self.depth_image_topic)
@@ -249,9 +267,15 @@ class IndustrialReconstruction(Node):
         if not self.live_integration:
             while len(self.tsdf_integration_data) > 0:
                 data = self.tsdf_integration_data.popleft()
-                rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(data[1], data[0], self.depth_scale, self.depth_trunc,
-                                                                          False)
-                self.tsdf_volume.integrate(rgbd, self.intrinsics, np.linalg.inv(data[2]))
+                try:
+                    rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+                        data[1], data[0], self.depth_scale, self.depth_trunc, False)
+                    self.tsdf_volume.integrate(rgbd, self.intrinsics, np.linalg.inv(data[2]))
+                except Exception as e:
+                    res.success = False
+                    res.message = "Failed to integrate cached frame into TSDF: " + str(e)
+                    self.get_logger().error(res.message)
+                    return res
 
         point_cloud = self.tsdf_volume.extract_point_cloud()
         if len(point_cloud.points) == 0:
@@ -280,6 +304,12 @@ class IndustrialReconstruction(Node):
         triangles_to_remove = cluster_n_triangles[triangle_clusters] < req.min_num_faces
         cropped_mesh.remove_triangles_by_mask(triangles_to_remove)
         cropped_mesh.remove_unreferenced_vertices()
+
+        if len(cropped_mesh.vertices) == 0 or len(cropped_mesh.triangles) == 0:
+            res.success = False
+            res.message = "The reconstructed mesh is empty after cropping/filtering"
+            self.get_logger().error(res.message)
+            return res
 
 
         o3d.io.write_triangle_mesh(req.mesh_filepath, cropped_mesh, False, True)
@@ -314,12 +344,35 @@ class IndustrialReconstruction(Node):
                     [o3d.geometry.Image(cv2_depth_img), o3d.geometry.Image(cv2_rgb_img), rgb_image_msg.header.stamp])
                 if (self.frame_count > 30):
                     data = self.sensor_data.popleft()
+                    gm_tf_stamped = None
                     try:
-                        gm_tf_stamped = self.buffer.lookup_transform(self.relative_frame, self.tracking_frame, data[2])
+                        gm_tf_stamped = self.buffer.lookup_transform(
+                            self.relative_frame,
+                            self.tracking_frame,
+                            data[2],
+                            timeout=Duration(seconds=self.tf_lookup_timeout_sec),
+                        )
                     except Exception as e:
-                        self.get_logger().error("Failed to get transform: " + str(e))
-
-                        return
+                        try:
+                            latest_tf = self.buffer.lookup_transform(
+                                self.relative_frame,
+                                self.tracking_frame,
+                                Time(),
+                                timeout=Duration(seconds=self.tf_lookup_timeout_sec),
+                            )
+                            delta_sec = _stamp_delta_seconds(data[2], latest_tf.header.stamp)
+                            if 0.0 <= delta_sec <= self.tf_future_tolerance_sec:
+                                gm_tf_stamped = latest_tf
+                                self.get_logger().warning(
+                                    "Using latest transform %.3f ms older than image stamp to avoid "
+                                    "future extrapolation" % (delta_sec * 1000.0)
+                                )
+                            else:
+                                self.get_logger().error("Failed to get transform: " + str(e))
+                                return
+                        except Exception:
+                            self.get_logger().error("Failed to get transform: " + str(e))
+                            return
                     rgb_t, rgb_r = transformStampedToVectors(gm_tf_stamped)
                     rgb_r_quat = Quaternion(rgb_r)
 
@@ -352,10 +405,11 @@ class IndustrialReconstruction(Node):
                                         cropped_mesh = mesh.crop(self.crop_box)
                                     else:
                                         cropped_mesh = mesh
-                                    mesh_msg = meshToRos(cropped_mesh)
-                                    mesh_msg.header.stamp = self.get_clock().now().to_msg()
-                                    mesh_msg.header.frame_id = self.relative_frame
-                                    self.mesh_pub.publish(mesh_msg)
+                                    if len(cropped_mesh.vertices) > 0 and len(cropped_mesh.triangles) > 0:
+                                        mesh_msg = meshToRos(cropped_mesh)
+                                        mesh_msg.header.stamp = self.get_clock().now().to_msg()
+                                        mesh_msg.header.frame_id = self.relative_frame
+                                        self.mesh_pub.publish(mesh_msg)
                             except Exception as e:
                                 self.get_logger().error("Error processing images into tsdf: " + str(e))
                                 self.integration_done = True

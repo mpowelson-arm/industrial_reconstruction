@@ -51,6 +51,22 @@ def transformStampedToVectors(gm_tf_stamped):
 def meshToRos(mesh):
     triangles = np.asarray(mesh.triangles)
     vertices = np.asarray(mesh.vertices)
+    if len(vertices) == 0 or len(triangles) == 0:
+        out_msg = Marker()
+        out_msg.type = out_msg.TRIANGLE_LIST
+        out_msg.action = out_msg.ADD
+        out_msg.id = 1
+        out_msg.scale.x = 1.0
+        out_msg.scale.y = 1.0
+        out_msg.scale.z = 1.0
+        out_msg.pose.position.x = 0.0
+        out_msg.pose.position.y = 0.0
+        out_msg.pose.position.z = 0.0
+        out_msg.pose.orientation.w = 1.0
+        out_msg.pose.orientation.x = 0.0
+        out_msg.pose.orientation.y = 0.0
+        out_msg.pose.orientation.z = 0.0
+        return out_msg
     # Check if vertex_colors exist
     if hasattr(mesh, 'vertex_colors') and len(mesh.vertex_colors) > 0:
         vertex_colors = np.asarray(mesh.vertex_colors)
