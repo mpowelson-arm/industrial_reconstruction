@@ -39,7 +39,8 @@ setup(
     entry_points={
         'console_scripts': [
             'archive_player = industrial_reconstruction.archive_player:main',
-            'industrial_reconstruction = industrial_reconstruction.industrial_reconstruction:main'
+            'industrial_reconstruction = industrial_reconstruction.industrial_reconstruction:main',
+            'archive_exporter = industrial_reconstruction.archive_exporter:main',
         ],
     },
 )

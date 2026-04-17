@@ -57,6 +57,21 @@ def _clock_delta_seconds(lhs, rhs):
 def _mesh_stats(mesh):
     return len(mesh.vertices), len(mesh.triangles)
 
+
+# Temporary local-fork experiment:
+# use Open3D RGB-D odometry to refine poses offline before TSDF integration.
+# Keep this disabled by default for the demo path to avoid extra post-scan CPU load.
+HARDCODED_POSE_REFINEMENT_ENABLED = False
+HARDCODED_POSE_REFINEMENT_MIN_DEPTH = 0.1
+HARDCODED_POSE_REFINEMENT_MAX_DEPTH_DIFF = 0.07
+HARDCODED_POSE_REFINEMENT_MAX_TRANSLATION_CORRECTION_M = 0.20
+HARDCODED_POSE_REFINEMENT_MAX_ROTATION_CORRECTION_RAD = np.radians(20.0)
+
+
+def _rotation_angle_from_matrix(rotation):
+    trace_term = np.clip((np.trace(rotation) - 1.0) * 0.5, -1.0, 1.0)
+    return np.arccos(trace_term)
+
 class IndustrialReconstruction(Node):
 
     def __init__(self):
@@ -308,8 +323,8 @@ class IndustrialReconstruction(Node):
             )
         )
         if not self.live_integration:
-            while len(self.tsdf_integration_data) > 0:
-                data = self.tsdf_integration_data.popleft()
+            integration_frames = self.getIntegrationFrames()
+            for data in integration_frames:
                 try:
                     rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
                         data[1], data[0], self.depth_scale, self.depth_trunc, False)
@@ -397,6 +412,111 @@ class IndustrialReconstruction(Node):
         res.success = True
         res.message = "Mesh Saved to " + req.mesh_filepath
         return res
+
+    def createRgbdImage(self, depth_image, color_image):
+        return o3d.geometry.RGBDImage.create_from_color_and_depth(
+            color_image,
+            depth_image,
+            self.depth_scale,
+            self.depth_trunc,
+            False,
+        )
+
+    def poseRefinementIsReasonable(self, tf_pose, refined_pose):
+        correction = np.linalg.inv(tf_pose) @ refined_pose
+        translation_correction = np.linalg.norm(correction[:3, 3])
+        rotation_correction = _rotation_angle_from_matrix(correction[:3, :3])
+        return (
+            translation_correction <= HARDCODED_POSE_REFINEMENT_MAX_TRANSLATION_CORRECTION_M
+            and rotation_correction <= HARDCODED_POSE_REFINEMENT_MAX_ROTATION_CORRECTION_RAD
+        )
+
+    def getIntegrationFrames(self):
+        frames = list(self.tsdf_integration_data)
+        self.tsdf_integration_data.clear()
+
+        if (
+            self.live_integration
+            or not HARDCODED_POSE_REFINEMENT_ENABLED
+            or len(frames) < 2
+            or self.intrinsics is None
+        ):
+            return frames
+
+        self.get_logger().info(
+            "Running hardcoded RGB-D odometry pose refinement on %d frame(s)" % len(frames)
+        )
+
+        option = o3d.pipelines.odometry.OdometryOption()
+        option.min_depth = HARDCODED_POSE_REFINEMENT_MIN_DEPTH
+        option.max_depth = self.depth_trunc
+        option.max_depth_diff = HARDCODED_POSE_REFINEMENT_MAX_DEPTH_DIFF
+        jacobian = o3d.pipelines.odometry.RGBDOdometryJacobianFromHybridTerm()
+
+        refined_frames = [[frames[0][0], frames[0][1], frames[0][2]]]
+        refined_poses = [frames[0][2]]
+        previous_rgbd = self.createRgbdImage(frames[0][0], frames[0][1])
+
+        successful_updates = 0
+        rejected_updates = 0
+        failed_updates = 0
+
+        for idx in range(1, len(frames)):
+            frame = frames[idx]
+            current_rgbd = self.createRgbdImage(frame[0], frame[1])
+            tf_prev_pose = frames[idx - 1][2]
+            tf_curr_pose = frame[2]
+            initial_guess = np.linalg.inv(tf_curr_pose) @ tf_prev_pose
+
+            try:
+                success, refined_relative_transform, _ = o3d.pipelines.odometry.compute_rgbd_odometry(
+                    previous_rgbd,
+                    current_rgbd,
+                    self.intrinsics,
+                    initial_guess,
+                    jacobian,
+                    option,
+                )
+            except Exception as exc:
+                success = False
+                failed_updates += 1
+                self.get_logger().warning(
+                    "Pose refinement threw for frame %d, falling back to TF pose: %s" % (idx, str(exc))
+                )
+
+            refined_pose = tf_curr_pose
+            if success:
+                candidate_pose = refined_poses[-1] @ np.linalg.inv(refined_relative_transform)
+                if self.poseRefinementIsReasonable(tf_curr_pose, candidate_pose):
+                    refined_pose = candidate_pose
+                    successful_updates += 1
+                else:
+                    rejected_updates += 1
+                    self.get_logger().warning(
+                        "Rejected refined pose for frame %d because it diverged too far from TF" % idx
+                    )
+            else:
+                failed_updates += 1
+                self.get_logger().warning(
+                    "Pose refinement failed for frame %d, falling back to TF pose" % idx
+                )
+
+            refined_poses.append(refined_pose)
+            refined_frames.append([frame[0], frame[1], refined_pose])
+            previous_rgbd = current_rgbd
+
+        if len(self.rgb_poses) == len(refined_poses):
+            self.rgb_poses = refined_poses
+
+        self.get_logger().info(
+            "Pose refinement summary: refined=%d rejected=%d failed=%d tf_fallbacks=%d" % (
+                successful_updates,
+                rejected_updates,
+                failed_updates,
+                rejected_updates + failed_updates,
+            )
+        )
+        return refined_frames
 
     def processPendingFrames(self, final_drain=False):
         if self.frame_count <= 30:
